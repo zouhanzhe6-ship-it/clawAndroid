@@ -1,0 +1,898 @@
+package io.github.myapp24;
+
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.accessibilityservice.GestureDescription;
+import android.animation.ValueAnimator;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.HardwareBuffer;
+import android.net.Uri;
+import android.os.*;
+import android.provider.Settings;
+import android.util.Base64;
+import android.view.*;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.*;
+import org.json.*;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+public class MainActivity extends Activity {
+
+    private SharedPreferences sp;
+    private EditText editApiKey, editApiUrl, editDefaultCmd;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        sp = getSharedPreferences("AI_CONFIG", MODE_PRIVATE);
+
+        LinearLayout mainLayout = new LinearLayout(this);
+        mainLayout.setOrientation(LinearLayout.VERTICAL);
+        mainLayout.setPadding(40, 60, 40, 40);
+        mainLayout.setBackgroundColor(Color.WHITE);
+
+        TextView title = new TextView(this);
+        title.setText("AI 视觉智能体 (多模态反馈版)");
+        title.setTextSize(22);
+        title.setGravity(Gravity.CENTER);
+        title.setPadding(0, 0, 0, 40);
+        mainLayout.addView(title);
+
+        editApiUrl = createEdit("接口地址", "https://open.bigmodel.cn/api/paas/v4/chat/completions", "API_URL");
+        mainLayout.addView(editApiUrl);
+
+        editApiKey = createEdit("API KEY", "cb6abc27ca3344cbaf71f509e45df620.gy3wEIcCZCuvxf8k", "API_KEY");
+        mainLayout.addView(editApiKey);
+
+        editDefaultCmd = createEdit("默认启动指令", "帮我点击屏幕上的微信", "DEF_CMD");
+        mainLayout.addView(editDefaultCmd);
+
+        Button save = new Button(this);
+        save.setText("1. 保存配置");
+        save.setOnClickListener(v -> {
+            sp.edit().putString("API_URL", editApiUrl.getText().toString().trim())
+                    .putString("API_KEY", editApiKey.getText().toString().trim())
+                    .putString("DEF_CMD", editDefaultCmd.getText().toString().trim()).apply();
+            Toast.makeText(this, "配置已保存", 0).show();
+        });
+        mainLayout.addView(save);
+
+        Button start = new Button(this);
+        start.setText("2. 启动视觉悬浮球");
+        start.setBackgroundColor(Color.parseColor("#00C853"));
+        start.setTextColor(Color.WHITE);
+        start.setOnClickListener(v -> {
+            if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+            } else if (!isAccessibilityOn(this)) {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } else {
+                startService(new Intent(this, AssistantService.class));
+                finish();
+            }
+        });
+        mainLayout.addView(start);
+
+        setContentView(mainLayout);
+    }
+
+    private EditText createEdit(String hint, String def, String key) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setText(sp.getString(key, def));
+        return et;
+    }
+
+    private boolean isAccessibilityOn(Context c) {
+        int e = 0;
+        try { e = Settings.Secure.getInt(c.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED); } catch (Exception ex) {}
+        return e == 1;
+    }
+
+    // ==========================================================
+    // 悬浮窗核心：包含截屏、反馈窗展示、防崩溃双重发包机制
+    // ==========================================================
+    public static class AssistantService extends Service {
+        private WindowManager wm;
+        private FrameLayout ball;
+        private CursorView cursor;
+        private LinearLayout feedbackWindow;
+        private ImageView feedbackImage;
+        private TextView feedbackText;
+        private WindowManager.LayoutParams bP, cP, fP;
+        private boolean isCV = false;
+        private Handler h = new Handler(Looper.getMainLooper());
+
+        // ---------- 新增：多轮 ReAct 所需成员 ----------
+        private List<JSONObject> messageHistory = new ArrayList<>();
+        private int reactRound = 0;
+        private static final int MAX_REACT_ROUNDS = 5;
+        // ---------------------------------------------
+
+        @Override public IBinder onBind(Intent i) { return null; }
+
+        @Override
+        public void onCreate() {
+            super.onCreate();
+            wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            initUI();
+            initFeedbackWindow();
+        }
+
+        private void initUI() {
+            bP = new WindowManager.LayoutParams(160, 160, Build.VERSION.SDK_INT >= 26 ? 2038 : 2002, 8, -3);
+            ball = new FrameLayout(this);
+            GradientDrawable gd = new GradientDrawable();
+            gd.setShape(GradientDrawable.OVAL);
+            gd.setColor(Color.parseColor("#E91E63")); // 视觉版粉红色
+            gd.setStroke(4, Color.WHITE);
+            ball.setBackground(gd);
+            ball.setOnTouchListener(new View.OnTouchListener() {
+                int x, y;
+                public boolean onTouch(View v, MotionEvent e) {
+                    if(e.getAction()==0){ x=(int)e.getRawX(); y=(int)e.getRawY(); }
+                    if(e.getAction()==2){ bP.x+=(int)e.getRawX()-x; bP.y+=(int)e.getRawY()-y; wm.updateViewLayout(ball, bP); x=(int)e.getRawX(); y=(int)e.getRawY(); }
+                    if(e.getAction()==1) showMenu();
+                    return true;
+                }
+            });
+            wm.addView(ball, bP);
+            
+            cursor = new CursorView(this);
+            cP = new WindowManager.LayoutParams(100, 100, Build.VERSION.SDK_INT >= 26 ? 2038 : 2002, 24, -3);
+            cP.gravity = Gravity.TOP | Gravity.START;
+        }
+
+        // 初始化图片反馈窗口 (右上角)
+        private void initFeedbackWindow() {
+            fP = new WindowManager.LayoutParams(350, WindowManager.LayoutParams.WRAP_CONTENT, Build.VERSION.SDK_INT >= 26 ? 2038 : 2002, 8, -3);
+            fP.gravity = Gravity.TOP | Gravity.END;
+            fP.y = 100;
+
+            feedbackWindow = new LinearLayout(this);
+            feedbackWindow.setOrientation(LinearLayout.VERTICAL);
+            feedbackWindow.setBackgroundColor(Color.parseColor("#CC000000")); // 半透明黑底
+            feedbackWindow.setPadding(10, 10, 10, 10);
+
+            feedbackText = new TextView(this);
+            feedbackText.setTextColor(Color.WHITE);
+            feedbackText.setTextSize(12);
+            feedbackText.setText("AI 视觉分析中...");
+            feedbackText.setGravity(Gravity.CENTER);
+            feedbackWindow.addView(feedbackText);
+
+            feedbackImage = new ImageView(this);
+            feedbackImage.setAdjustViewBounds(true);
+            feedbackWindow.addView(feedbackImage);
+
+            feedbackWindow.setVisibility(View.GONE);
+            wm.addView(feedbackWindow, fP);
+        }
+
+        private void showMenu() {
+            PopupMenu p = new PopupMenu(this, ball);
+            p.getMenu().add("发送视觉指令");
+            p.getMenu().add("光流预测模式"); // [新增] 光流模式菜单
+            p.getMenu().add("开关鼠标指针");
+            p.setOnMenuItemClickListener(item -> {
+                if(item.getTitle().toString().contains("视觉")) showInput();
+                else if(item.getTitle().toString().contains("光流")) showOpticalFlowInput(); // [新增] 光流模式入口
+                else toggleC();
+                return true;
+            });
+            p.show();
+        }
+
+        // [新增] 光流模式的输入对话框
+        private void showOpticalFlowInput() {
+            EditText et = new EditText(this);
+            et.setHint("输入指令（如：点击滑动中的第3个视频）");
+            AlertDialog d = new AlertDialog.Builder(this).setTitle("光流预测模式").setView(et)
+                .setPositiveButton("执行", (di, w) -> startVisionProcessWithOpticalFlow(et.getText().toString())).create();
+            if(Build.VERSION.SDK_INT>=26) d.getWindow().setType(2038); else d.getWindow().setType(2003);
+            d.show();
+        }
+
+        private void showInput() {
+            EditText et = new EditText(this);
+            et.setHint("如：点击屏幕上的【设置】");
+            AlertDialog d = new AlertDialog.Builder(this).setTitle("发送多模态指令").setView(et)
+                .setPositiveButton("执行", (di, w) -> startVisionProcess(et.getText().toString())).create();
+            if(Build.VERSION.SDK_INT>=26) d.getWindow().setType(2038); else d.getWindow().setType(2003);
+            d.show();
+        }
+
+        private void toggleC() {
+            if(!isCV) wm.addView(cursor, cP); else wm.removeView(cursor);
+            isCV = !isCV;
+        }
+
+        // [新增] 辅助类：存储可点击节点信息（用于标注）
+        private static class ClickableNode {
+            int x, y;
+            String label;
+            Rect rect;
+            ClickableNode(int x, int y, String label, Rect rect) {
+                this.x = x; this.y = y; this.label = label; this.rect = rect;
+            }
+        }
+
+        // [新增] 在 Bitmap 上绘制编号圆圈（原有标注功能）
+        private Bitmap annotateBitmap(Bitmap original, List<ClickableNode> nodes) {
+            if (original == null || nodes == null || nodes.isEmpty()) return original;
+            Bitmap annotated = original.copy(Bitmap.Config.ARGB_8888, true);
+            Canvas canvas = new Canvas(annotated);
+            Paint circlePaint = new Paint();
+            circlePaint.setColor(Color.RED);
+            circlePaint.setStyle(Paint.Style.STROKE);
+            circlePaint.setStrokeWidth(4);
+            circlePaint.setAntiAlias(true);
+
+            Paint fillPaint = new Paint();
+            fillPaint.setColor(0xAAFF0000);
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setAntiAlias(true);
+
+            Paint textPaint = new Paint();
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTextSize(30);
+            textPaint.setFakeBoldText(true);
+            textPaint.setAntiAlias(true);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+
+            int index = 1;
+            for (ClickableNode node : nodes) {
+                canvas.drawCircle(node.x, node.y, 40, circlePaint);
+                canvas.drawCircle(node.x, node.y, 38, fillPaint);
+                canvas.drawText(String.valueOf(index), node.x, node.y + 10, textPaint);
+                index++;
+            }
+            return annotated;
+        }
+
+        // [新增] 光流预测辅助类：连续截屏并计算运动矢量
+        private class OpticalFlowHelper {
+            private static final int FRAME_COUNT = 3;
+            private static final int DELAY_MS = 50; // 帧间隔
+            private List<Bitmap> frames = new ArrayList<>();
+            private int captured = 0;
+            private OpticalFlowCallback callback;
+
+            interface OpticalFlowCallback {
+                void onResult(List<Bitmap> frames, List<Point> velocities); // velocities 为每个可点击节点的速度矢量
+            }
+
+            public void startCapture(OpticalFlowCallback cb) {
+                callback = cb;
+                captured = 0;
+                frames.clear();
+                captureNext();
+            }
+
+            private void captureNext() {
+                if (captured >= FRAME_COUNT) {
+                    // 所有帧捕获完成，计算速度
+                    new Thread(() -> {
+                        List<Point> velocities = computeVelocities();
+                        h.post(() -> callback.onResult(new ArrayList<>(frames), velocities));
+                    }).start();
+                    return;
+                }
+                AutoAgent.instance.captureScreen(bitmap -> {
+                    if (bitmap != null) {
+                        frames.add(bitmap.copy(Bitmap.Config.ARGB_8888, true));
+                    } else {
+                        frames.add(null); // 占位
+                    }
+                    captured++;
+                    if (captured < FRAME_COUNT) {
+                        h.postDelayed(this::captureNext, DELAY_MS);
+                    } else {
+                        // 所有帧捕获完成，计算速度
+                        new Thread(() -> {
+                            List<Point> velocities = computeVelocities();
+                            h.post(() -> callback.onResult(new ArrayList<>(frames), velocities));
+                        }).start();
+                    }
+                });
+            }
+
+            // 简化版光流：基于可点击节点中心坐标的位移
+            private List<Point> computeVelocities() {
+                List<Point> velocities = new ArrayList<>();
+                if (frames.size() < 2) return velocities;
+                // 获取每帧的可点击节点列表（基于节点树，不是图像匹配）
+                List<List<ClickableNode>> frameNodes = new ArrayList<>();
+                for (Bitmap b : frames) {
+                    if (b == null) {
+                        frameNodes.add(new ArrayList<>());
+                    } else {
+                        frameNodes.add(AutoAgent.instance.getClickableNodes());
+                    }
+                }
+                // 假设节点顺序一致（实际需匹配，这里简化：按顺序对应）
+                int nodeCount = frameNodes.get(0).size();
+                for (int i = 0; i < nodeCount; i++) {
+                    int dx = 0, dy = 0;
+                    for (int j = 1; j < frameNodes.size(); j++) {
+                        if (j-1 < frameNodes.get(j).size() && i < frameNodes.get(j-1).size()) {
+                            ClickableNode prev = frameNodes.get(j-1).get(i);
+                            ClickableNode curr = frameNodes.get(j).get(i);
+                            dx += curr.x - prev.x;
+                            dy += curr.y - prev.y;
+                        }
+                    }
+                    velocities.add(new Point(dx, dy));
+                }
+                return velocities;
+            }
+        }
+
+        // [新增] 光流预测模式的主流程
+        private void startVisionProcessWithOpticalFlow(String userText) {
+            if (AutoAgent.instance == null) {
+                Toast.makeText(this, "无障碍未运行", 1).show(); return;
+            }
+
+            feedbackText.setText("正在捕获连续帧...");
+            feedbackWindow.setVisibility(View.VISIBLE);
+
+            OpticalFlowHelper ofh = new OpticalFlowHelper();
+            ofh.startCapture((frames, velocities) -> {
+                if (frames.isEmpty() || frames.get(0) == null) {
+                    feedbackText.setText("截屏失败，降级为普通模式");
+                    startVisionProcess(userText); // 降级
+                    return;
+                }
+
+                // 取第一帧进行标注
+                Bitmap firstFrame = frames.get(0);
+                List<ClickableNode> nodes = AutoAgent.instance.getClickableNodes();
+                Bitmap annotated = annotateBitmap(firstFrame, nodes);
+
+                // 在图上叠加速度箭头（可选）
+                annotated = drawVelocityArrows(annotated, nodes, velocities);
+
+                feedbackImage.setImageBitmap(annotated);
+                feedbackText.setText("正在上传光流图...");
+
+                new Thread(() -> {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    annotated.compress(Bitmap.CompressFormat.JPEG, 30, baos);
+                    String base64Img = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+
+                    // 构建包含速度信息的系统提示
+                    StringBuilder velocityInfo = new StringBuilder();
+                    for (int i = 0; i < nodes.size(); i++) {
+                        ClickableNode node = nodes.get(i);
+                        Point v = velocities.get(i);
+                        velocityInfo.append("节点").append(i+1).append(": 速度(").append(v.x).append(",").append(v.y).append(") ")
+                                .append("预测位置: ").append(node.x + v.x).append(",").append(node.y + v.y).append("\n");
+                    }
+
+                    messageHistory.clear();
+                    reactRound = 0;
+                    String screenContext = AutoAgent.instance.getScreenNodeTree();
+                    try {
+                        String sysPrompt = "你是一个手机控制助手。图中标注了可点击节点的编号，并提供了每个节点的运动速度（像素/帧）。当前屏幕节点树:\n" + screenContext +
+                                "\n速度信息:\n" + velocityInfo.toString();
+                        messageHistory.add(new JSONObject().put("role", "system").put("content", sysPrompt));
+                        JSONObject userMsg = new JSONObject();
+                        userMsg.put("role", "user");
+                        JSONArray contentArr = new JSONArray();
+                        contentArr.put(new JSONObject().put("type", "text").put("text", userText));
+                        contentArr.put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/jpeg;base64," + base64Img)));
+                        userMsg.put("content", contentArr);
+                        messageHistory.add(userMsg);
+                    } catch (JSONException e) { e.printStackTrace(); }
+                    sendToAI(userText, base64Img, true);
+                }).start();
+            });
+        }
+
+        // [新增] 在图上绘制速度箭头（可选辅助）
+        private Bitmap drawVelocityArrows(Bitmap bm, List<ClickableNode> nodes, List<Point> velocities) {
+            Bitmap result = bm.copy(Bitmap.Config.ARGB_8888, true);
+            Canvas canvas = new Canvas(result);
+            Paint arrowPaint = new Paint();
+            arrowPaint.setColor(Color.YELLOW);
+            arrowPaint.setStrokeWidth(5);
+            arrowPaint.setStyle(Paint.Style.STROKE);
+            arrowPaint.setAntiAlias(true);
+
+            for (int i = 0; i < nodes.size(); i++) {
+                ClickableNode node = nodes.get(i);
+                Point v = velocities.get(i);
+                if (v.x != 0 || v.y != 0) {
+                    float endX = node.x + v.x * 2; // 放大显示
+                    float endY = node.y + v.y * 2;
+                    canvas.drawLine(node.x, node.y, endX, endY, arrowPaint);
+                    // 画箭头三角形
+                    float angle = (float) Math.atan2(v.y, v.x);
+                    float arrowSize = 20;
+                    float arrowX1 = endX - arrowSize * (float) Math.cos(angle - 0.3);
+                    float arrowY1 = endY - arrowSize * (float) Math.sin(angle - 0.3);
+                    float arrowX2 = endX - arrowSize * (float) Math.cos(angle + 0.3);
+                    float arrowY2 = endY - arrowSize * (float) Math.sin(angle + 0.3);
+                    Path arrowHead = new Path();
+                    arrowHead.moveTo(endX, endY);
+                    arrowHead.lineTo(arrowX1, arrowY1);
+                    arrowHead.lineTo(arrowX2, arrowY2);
+                    arrowHead.close();
+                    canvas.drawPath(arrowHead, arrowPaint);
+                }
+            }
+            return result;
+        }
+
+        // 步骤 1：截屏并显示在反馈窗（原有）
+        private void startVisionProcess(String userText) {
+            if (AutoAgent.instance == null) {
+                Toast.makeText(this, "拦截：无障碍未运行", 1).show(); return;
+            }
+
+            feedbackText.setText("正在捕获屏幕...");
+            feedbackWindow.setVisibility(View.VISIBLE);
+
+            AutoAgent.instance.captureScreen(bitmap -> {
+                if (bitmap != null) {
+                    // 标注
+                    List<ClickableNode> clickableNodes = AutoAgent.instance.getClickableNodes();
+                    Bitmap annotatedBitmap = annotateBitmap(bitmap, clickableNodes);
+                    feedbackImage.setImageBitmap(annotatedBitmap);
+                    feedbackText.setText("正在上传至 AI 终端...");
+                    
+                    new Thread(() -> {
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                        annotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 30, baos);
+                        String base64Img = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+
+                        messageHistory.clear();
+                        reactRound = 0;
+                        String screenContext = AutoAgent.instance.getScreenNodeTree();
+                        try {
+                            String sysPrompt = "你是一个手机控制助手。你【只能】通过调用工具来工作。\n当前屏幕文字节点坐标:\n" + screenContext;
+                            messageHistory.add(new JSONObject().put("role", "system").put("content", sysPrompt));
+                            JSONObject userMsg = new JSONObject();
+                            userMsg.put("role", "user");
+                            JSONArray contentArr = new JSONArray();
+                            contentArr.put(new JSONObject().put("type", "text").put("text", userText));
+                            contentArr.put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/jpeg;base64," + base64Img)));
+                            userMsg.put("content", contentArr);
+                            messageHistory.add(userMsg);
+                        } catch (JSONException e) { e.printStackTrace(); }
+                        sendToAI(userText, base64Img, true);
+                    }).start();
+                } else {
+                    h.post(() -> {
+                        feedbackText.setText("截屏失败，降级为纯文本分析...");
+                        feedbackText.setTextColor(Color.YELLOW);
+                        messageHistory.clear();
+                        reactRound = 0;
+                        String screenContext = AutoAgent.instance.getScreenNodeTree();
+                        try {
+                            messageHistory.add(new JSONObject().put("role", "system").put("content", "你是一个手机控制助手。你【只能】通过调用工具来工作。\n当前屏幕文字节点坐标:\n" + screenContext));
+                            messageHistory.add(new JSONObject().put("role", "user").put("content", userText));
+                        } catch (JSONException e) {}
+                        sendToAI(userText, null, false);
+                    });
+                }
+            });
+        }
+
+        // 步骤 2：发包与智能防崩溃（原有）
+        private void sendToAI(String userText, String base64Img, boolean isFirstTry) {
+            SharedPreferences sp = getSharedPreferences("AI_CONFIG", 0);
+            String url = sp.getString("API_URL", "");
+            String key = sp.getString("API_KEY", "");
+
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                c.setRequestMethod("POST");
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setRequestProperty("Authorization", "Bearer " + key);
+                c.setConnectTimeout(10000); 
+                c.setDoOutput(true);
+
+                JSONObject body = new JSONObject();
+                body.put("model", "glm-4.6v");
+                
+                JSONArray msgs = new JSONArray();
+                for (JSONObject msg : messageHistory) {
+                    msgs.put(msg);
+                }
+                body.put("messages", msgs);
+
+                JSONArray tools = new JSONArray();
+                String[] acts = {"nav_back", "nav_home", "nav_recents", "sys_notification", "sys_screenshot", "action_click", "action_long", "gesture_up", "gesture_down", "gesture_left", "gesture_right", "gesture_bezier"};
+                for(String a : acts) {
+                    if ("gesture_bezier".equals(a)) {
+                        JSONObject tool = new JSONObject();
+                        tool.put("type", "function");
+                        JSONObject func = new JSONObject();
+                        func.put("name", "gesture_bezier");
+                        JSONObject params = new JSONObject();
+                        params.put("type", "object");
+                        JSONObject properties = new JSONObject();
+                        JSONObject pointsProp = new JSONObject();
+                        pointsProp.put("type", "array");
+                        JSONObject items = new JSONObject();
+                        items.put("type", "object");
+                        JSONObject itemProps = new JSONObject();
+                        itemProps.put("x", new JSONObject().put("type", "integer"));
+                        itemProps.put("y", new JSONObject().put("type", "integer"));
+                        items.put("properties", itemProps);
+                        pointsProp.put("items", items);
+                        properties.put("points", pointsProp);
+                        params.put("properties", properties);
+                        params.put("required", new JSONArray().put("points"));
+                        func.put("parameters", params);
+                        tool.put("function", func);
+                        tools.put(tool);
+                    } else {
+                        tools.put(new JSONObject("{\"type\":\"function\",\"function\":{\"name\":\""+a+"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}}}"));
+                    }
+                }
+                body.put("tools", tools);
+
+                OutputStream os = c.getOutputStream();
+                os.write(body.toString().getBytes("UTF-8"));
+                os.close();
+
+                int code = c.getResponseCode();
+                
+                if (code == 400 && isFirstTry && base64Img != null) {
+                    h.post(() -> {
+                        feedbackText.setText("当前模型不支持看图，自动降级为 UI 透视模式！");
+                        feedbackText.setTextColor(Color.YELLOW);
+                    });
+                    if (!messageHistory.isEmpty() && messageHistory.get(messageHistory.size()-1).optString("role").equals("user")) {
+                        messageHistory.remove(messageHistory.size()-1);
+                        try {
+                            JSONObject textUserMsg = new JSONObject();
+                            textUserMsg.put("role", "user");
+                            textUserMsg.put("content", userText);
+                            messageHistory.add(textUserMsg);
+                        } catch (JSONException e) {}
+                    }
+                    sendToAI(userText, null, false);
+                    return;
+                } else if (code != 200) {
+                    String errorMsg = "API 报错: " + code;
+                    try {
+                        InputStream errorStream = c.getErrorStream();
+                        if (errorStream != null) {
+                            BufferedReader errorReader = new BufferedReader(new InputStreamReader(errorStream));
+                            StringBuilder errorBody = new StringBuilder();
+                            String line;
+                            while ((line = errorReader.readLine()) != null) {
+                                errorBody.append(line);
+                            }
+                            errorReader.close();
+                            if (errorBody.length() > 0) {
+                                errorMsg += " - " + errorBody.toString();
+                            }
+                        }
+                    } catch (Exception e) {}
+                    final String finalErrorMsg = errorMsg;
+                    h.post(() -> {
+                        feedbackText.setText(finalErrorMsg);
+                        feedbackText.setTextColor(Color.RED);
+                        h.postDelayed(() -> feedbackWindow.setVisibility(View.GONE), 3000);
+                    });
+                    return;
+                }
+
+                BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()));
+                StringBuilder res = new StringBuilder(); String l;
+                while((l = r.readLine()) != null) res.append(l);
+                
+                JSONObject jo = new JSONObject(res.toString());
+                JSONObject message = jo.getJSONArray("choices").getJSONObject(0).getJSONObject("message");
+
+                messageHistory.add(message);
+
+                if (message.has("tool_calls")) {
+                    JSONArray tCalls = message.getJSONArray("tool_calls");
+                    for(int i=0; i<tCalls.length(); i++) {
+                        JSONObject func = tCalls.getJSONObject(i).getJSONObject("function");
+                        String name = func.getString("name");
+                        JSONObject args = new JSONObject(func.optString("arguments", "{}"));
+                        if ("gesture_bezier".equals(name)) {
+                            JSONArray points = args.optJSONArray("points");
+                            if (points != null) {
+                                h.post(() -> feedbackText.setText("▶ 执行: gesture_bezier (" + points.length() + "点)"));
+                                h.post(() -> executeBezier(points));
+                            }
+                        } else {
+                            int x = args.optInt("x", 500);
+                            int y = args.optInt("y", 1000);
+                            final String actionName = name;
+                            final int fx = x, fy = y;
+                            h.post(() -> feedbackText.setText("▶ 执行: " + actionName + " (" + fx + "," + fy + ")"));
+                            h.post(() -> execute(actionName, fx, fy));
+                        }
+                    }
+
+                    reactRound++;
+                    if (reactRound < MAX_REACT_ROUNDS) {
+                        h.post(() -> feedbackText.setText("⏳ 动作执行完毕，等待屏幕变化 (1.5s)"));
+                        h.postDelayed(() -> {
+                            h.post(() -> feedbackText.setText("🔍 正在观察屏幕变化..."));
+                            AutoAgent.instance.captureScreen(newBitmap -> {
+                                if (newBitmap != null) {
+                                    List<ClickableNode> newNodes = AutoAgent.instance.getClickableNodes();
+                                    Bitmap newAnnotated = annotateBitmap(newBitmap, newNodes);
+                                    feedbackImage.setImageBitmap(newAnnotated);
+                                    new Thread(() -> {
+                                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                                        newAnnotated.compress(Bitmap.CompressFormat.JPEG, 30, baos);
+                                        String newBase64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                                        try {
+                                            JSONObject obsMsg = new JSONObject();
+                                            obsMsg.put("role", "user");
+                                            JSONArray contentArr = new JSONArray();
+                                            contentArr.put(new JSONObject().put("type", "text").put("text", "观察结果（动作后的屏幕）"));
+                                            contentArr.put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/jpeg;base64," + newBase64)));
+                                            obsMsg.put("content", contentArr);
+                                            messageHistory.add(obsMsg);
+                                        } catch (JSONException e) {}
+                                        sendToAI(null, null, false);
+                                    }).start();
+                                } else {
+                                    h.post(() -> feedbackText.setText("⚠️ 观察截屏失败，使用节点树继续"));
+                                    String screenContext = AutoAgent.instance.getScreenNodeTree();
+                                    try {
+                                        JSONObject obsMsg = new JSONObject();
+                                        obsMsg.put("role", "user");
+                                        obsMsg.put("content", "观察结果（屏幕节点树）：\n" + screenContext);
+                                        messageHistory.add(obsMsg);
+                                    } catch (JSONException e) {}
+                                    sendToAI(null, null, false);
+                                }
+                            });
+                        }, 1500);
+                    } else {
+                        h.post(() -> {
+                            feedbackText.setText("✅ 已达最大交互轮次 (5)，任务结束。");
+                            feedbackText.setTextColor(Color.GREEN);
+                            h.postDelayed(() -> feedbackWindow.setVisibility(View.GONE), 3000);
+                        });
+                    }
+                } else {
+                    String reply = message.optString("content", "任务完成（无具体回复）");
+                    h.post(() -> {
+                        feedbackText.setText("💬 AI: " + reply);
+                        feedbackText.setTextColor(Color.CYAN);
+                        h.postDelayed(() -> feedbackWindow.setVisibility(View.GONE), 3000);
+                    });
+                }
+
+            } catch (Exception e) {
+                h.post(() -> {
+                    feedbackText.setText("❌ 网络异常: " + e.getMessage());
+                    feedbackText.setTextColor(Color.RED);
+                    h.postDelayed(() -> feedbackWindow.setVisibility(View.GONE), 2000);
+                });
+            }
+        }
+
+        private void execute(String action, int tx, int ty) {
+            if (isCV && tx > 0) {
+                ValueAnimator v = ValueAnimator.ofFloat(0, 1);
+                int sx = cP.x, sy = cP.y;
+                v.addUpdateListener(a -> {
+                    float f = (float)a.getAnimatedValue();
+                    cP.x = (int)(sx + (tx - sx) * f); cP.y = (int)(sy + (ty - sy) * f);
+                    wm.updateViewLayout(cursor, cP);
+                });
+                v.setDuration(300).start();
+            }
+            h.postDelayed(() -> { if(AutoAgent.instance != null) AutoAgent.instance.doAction(action, tx, ty); }, 350);
+        }
+
+        private void executeBezier(JSONArray points) {
+            if (points.length() < 2) return;
+            Path path = new Path();
+            try {
+                JSONObject first = points.getJSONObject(0);
+                path.moveTo(first.getInt("x"), first.getInt("y"));
+                for (int i = 1; i < points.length(); i++) {
+                    JSONObject pt = points.getJSONObject(i);
+                    path.lineTo(pt.getInt("x"), pt.getInt("y"));
+                }
+                int duration = Math.max(500, points.length() * 200);
+                GestureDescription gesture = new GestureDescription.Builder()
+                        .addStroke(new GestureDescription.StrokeDescription(path, 0, duration))
+                        .build();
+                if (AutoAgent.instance != null) {
+                    AutoAgent.instance.dispatchGesture(gesture, null, null);
+                }
+            } catch (JSONException e) {
+                e.printStackTrace();
+            }
+        }
+
+        @Override public void onDestroy() {
+            super.onDestroy();
+            if (ball != null) wm.removeView(ball);
+            if (isCV) wm.removeView(cursor);
+            if (feedbackWindow != null) wm.removeView(feedbackWindow);
+        }
+    }
+
+    // ==========================================================
+    // 执行器：加入截屏回调接口
+    // ==========================================================
+    public static class AutoAgent extends AccessibilityService {
+        public static AutoAgent instance;
+
+        @Override
+        protected void onServiceConnected() {
+            super.onServiceConnected();
+            instance = this;
+
+            if (Build.VERSION.SDK_INT >= 30) {
+                AccessibilityServiceInfo info = getServiceInfo();
+                if (info != null) {
+                    info.flags |= 0x00000200;
+                    setServiceInfo(info);
+                }
+            }
+        }
+
+        public interface ScreenCallback { void onResult(Bitmap bitmap); }
+
+        public void captureScreen(ScreenCallback callback) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                    @Override
+                    public void onSuccess(ScreenshotResult result) {
+                        try {
+                            HardwareBuffer hwBuffer = result.getHardwareBuffer();
+                            Bitmap bitmap = Bitmap.wrapHardwareBuffer(hwBuffer, result.getColorSpace());
+                            Bitmap copy = bitmap.copy(Bitmap.Config.ARGB_8888, true);
+                            hwBuffer.close();
+                            callback.onResult(copy);
+                        } catch (Exception e) {
+                            callback.onResult(null);
+                        }
+                    }
+                    @Override public void onFailure(int errorCode) { callback.onResult(null); }
+                });
+            } else {
+                callback.onResult(null);
+            }
+        }
+
+        public String getScreenNodeTree() {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return "无内容";
+            StringBuilder sb = new StringBuilder();
+            traverseNode(root, sb);
+            return sb.toString();
+        }
+
+        private void traverseNode(AccessibilityNodeInfo node, StringBuilder sb) {
+            if (node == null) return;
+            CharSequence text = node.getText();
+            CharSequence desc = node.getContentDescription();
+            if (node.isClickable() && (text != null || desc != null)) {
+                String nodeName = text != null ? text.toString() : desc.toString();
+                Rect rect = new Rect();
+                node.getBoundsInScreen(rect);
+                sb.append("[").append(nodeName).append("] x=").append(rect.centerX()).append(", y=").append(rect.centerY()).append("\n");
+            }
+            for (int i = 0; i < node.getChildCount(); i++) traverseNode(node.getChild(i), sb);
+        }
+
+        // 拓扑哈希（新增）
+        public String generateTopologyHash() {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return "";
+            StringBuilder sb = new StringBuilder();
+            buildTopologyHash(root, sb);
+            return String.valueOf(sb.toString().hashCode());
+        }
+
+        private void buildTopologyHash(AccessibilityNodeInfo node, StringBuilder sb) {
+            if (node == null) return;
+            String className = node.getClassName() != null ? node.getClassName().toString() : "null";
+            boolean clickable = node.isClickable();
+            Rect rect = new Rect();
+            node.getBoundsInScreen(rect);
+            int regionX = rect.centerX() / 100;
+            int regionY = rect.centerY() / 100;
+            sb.append(className).append("|").append(clickable ? "1" : "0").append("|").append(regionX).append(",").append(regionY);
+            for (int i = 0; i < node.getChildCount(); i++) {
+                AccessibilityNodeInfo child = node.getChild(i);
+                if (child != null) {
+                    sb.append("[");
+                    buildTopologyHash(child, sb);
+                    sb.append("]");
+                }
+            }
+        }
+
+        // 获取可点击节点列表（用于标注）
+        public List<AssistantService.ClickableNode> getClickableNodes() {
+            List<AssistantService.ClickableNode> nodes = new ArrayList<>();
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null) {
+                collectClickableNodes(root, nodes);
+            }
+            return nodes;
+        }
+
+        private void collectClickableNodes(AccessibilityNodeInfo node, List<AssistantService.ClickableNode> out) {
+            if (node == null) return;
+            if (node.isClickable()) {
+                Rect rect = new Rect();
+                node.getBoundsInScreen(rect);
+                if (rect.width() > 0 && rect.height() > 0) {
+                    String label = "";
+                    if (node.getText() != null) label = node.getText().toString();
+                    else if (node.getContentDescription() != null) label = node.getContentDescription().toString();
+                    out.add(new AssistantService.ClickableNode(rect.centerX(), rect.centerY(), label, rect));
+                }
+            }
+            for (int i = 0; i < node.getChildCount(); i++) {
+                collectClickableNodes(node.getChild(i), out);
+            }
+        }
+
+        public void doAction(String type, int x, int y) {
+            switch (type) {
+                case "nav_back": performGlobalAction(1); break;
+                case "nav_home": performGlobalAction(2); break;
+                case "nav_recents": performGlobalAction(3); break;
+                case "sys_notification": performGlobalAction(4); break;
+                case "sys_screenshot": if(Build.VERSION.SDK_INT>=28) performGlobalAction(9); break;
+                case "action_click": dispatchGesture(move(x, y, 100), null, null); break;
+                case "action_long": dispatchGesture(move(x, y, 1000), null, null); break;
+                case "gesture_up": scroll(500, 1500, 500, 500); break;
+                case "gesture_down": scroll(500, 500, 500, 1500); break;
+                case "gesture_left": scroll(800, 1000, 200, 1000); break;
+                case "gesture_right": scroll(200, 1000, 800, 1000); break;
+            }
+        }
+
+        private GestureDescription move(int x, int y, int dur) {
+            Path p = new Path(); p.moveTo(x, y);
+            return new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(p, 0, dur)).build();
+        }
+
+        private void scroll(int x1, int y1, int x2, int y2) {
+            Path p = new Path(); p.moveTo(x1, y1); p.lineTo(x2, y2);
+            dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(p, 0, 400)).build(), null, null);
+        }
+
+        @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
+        @Override public void onInterrupt() {}
+    }
+
+    public static class CursorView extends View {
+        public CursorView(Context c) { super(c); }
+        @Override protected void onDraw(Canvas c) {
+            Paint p = new Paint(); p.setColor(Color.BLACK);
+            Path path = new Path(); path.moveTo(0,0); path.lineTo(0,40); path.lineTo(10,30); path.lineTo(30,30); path.close();
+            c.drawPath(path, p);
+        }
+    }
+}
